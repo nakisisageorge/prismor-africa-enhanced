@@ -3124,6 +3124,239 @@ def _cmd_egress(args: argparse.Namespace, parser: argparse.ArgumentParser, works
     return
 
 
+# ── benchmark: regression detection ──────────────────────────────────
+def _cmd_benchmark(args: argparse.Namespace, parser: argparse.ArgumentParser, workspace: Path, **_: Any) -> Any:
+    from prismor.runtime.benchmark import (
+        get_storage, get_runner, get_detector, BenchmarkResult
+    )
+    import json
+    import subprocess
+    import time
+
+    def _get_git_info():
+        try:
+            commit_hash = subprocess.run(
+                ["git", "rev-parse", "HEAD"], capture_output=True, text=True, check=False
+            ).stdout.strip()[:12]
+        except Exception:
+            commit_hash = "unknown"
+        try:
+            branch = subprocess.run(
+                ["git", "rev-parse", "--abbrev-ref", "HEAD"],
+                capture_output=True, text=True, check=False
+            ).stdout.strip()
+        except Exception:
+            branch = "unknown"
+        return commit_hash, branch
+
+    commit_hash, branch = _get_git_info()
+    storage = get_storage()
+    runner = get_runner(storage)
+    detector = get_detector(storage, getattr(args, "threshold", 5.0))
+
+    bc = getattr(args, "benchmark_command", None)
+
+    if bc == "run":
+        category = getattr(args, "category", None)
+        iterations = getattr(args, "iterations", 10)
+        establish_baseline = getattr(args, "baseline", False)
+        check_regression = not getattr(args, "no_check", True)
+        threshold = getattr(args, "threshold", 5.0)
+        output_json = getattr(args, "json", False)
+
+        # Override iterations
+        if iterations != 10:
+            for bench in runner.benchmarks.values():
+                bench.iterations = iterations
+
+        if category:
+            results = runner.run_category(category, commit_hash, branch)
+        else:
+            results = runner.run_all(commit_hash, branch)
+
+        if establish_baseline:
+            baselines = runner.establish_baselines(commit_hash, branch)
+            print(f"Established {len(baselines)} baselines")
+
+        if check_regression:
+            alerts = detector.check_regressions(commit_hash, branch)
+            if alerts:
+                print(f"REGRESSION: {len(alerts)} regression(s) detected!")
+                for alert in alerts:
+                    print(f"  {alert.category}.{alert.name}: {alert.regression_pct:.1f}% regression")
+            else:
+                print("No regressions detected")
+
+        if output_json:
+            data = [
+                {
+                    "category": r.category,
+                    "name": r.name,
+                    "value": r.value,
+                    "unit": r.unit,
+                    "commit": r.commit_hash,
+                    "branch": r.branch,
+                    "timestamp": r.timestamp
+                }
+                for r in results
+            ]
+            print(json.dumps(data, indent=2))
+        else:
+            # Table output
+            print(f"Benchmark Results ({commit_hash[:8]} on {branch})")
+            print(f"{'Category':<20} {'Name':<30} {'Value':>10} {'Unit':<8}")
+            print("-" * 70)
+            for result in results:
+                print(f"{result.category:<20} {result.name:<30} {result.value:>10.2f} {result.unit:<8}")
+        return
+
+    if bc == "baseline":
+        list_baselines = getattr(args, "list", False)
+        set_baseline = getattr(args, "set", False)
+        category = getattr(args, "category", None)
+        name = getattr(args, "name", None)
+        value = getattr(args, "value", None)
+        unit = getattr(args, "unit", "ms")
+        show = getattr(args, "show", False)
+
+        if list_baselines:
+            baselines = storage.get_all_baselines(branch)
+            if not baselines:
+                print("No baselines set")
+                return
+            print(f"Baselines ({branch})")
+            print(f"{'Category':<20} {'Name':<30} {'Baseline':>10} {'Unit':<8} {'Commit':<10}")
+            print("-" * 80)
+            for b in baselines:
+                if category and b["category"] != category:
+                    continue
+                if name and b["name"] != name:
+                    continue
+                print(f"{b['category']:<20} {b['name']:<30} {b['baseline_value']:>10.2f} {b['unit']:<8} {b['commit_hash'][:8]}")
+            return
+
+        if set_baseline:
+            if not category or not name or value is None:
+                print("--category, --name, and --value required for --set")
+                raise SystemExit(1)
+            storage.set_baseline(category, name, value, unit, commit_hash, branch)
+            print(f"Baseline set: {category}.{name} = {value} {unit}")
+            return
+
+        if show:
+            if not category or not name:
+                print("--category and --name required for --show")
+                raise SystemExit(1)
+            baseline = storage.get_baseline(category, name, branch)
+            if baseline:
+                print(json.dumps(baseline, indent=2, default=str))
+            else:
+                print(f"No baseline for {category}.{name}")
+            return
+
+        parser.parse_args(["benchmark", "baseline", "--help"])
+        return
+
+    if bc == "regressions":
+        alert_branch = getattr(args, "branch", None)
+        acknowledged = getattr(args, "acknowledged", False)
+        limit = getattr(args, "limit", 20)
+        output_json = getattr(args, "json", False)
+
+        alerts = storage.get_regression_alerts(branch=alert_branch, acknowledged=acknowledged, limit=limit)
+
+        if output_json:
+            print(json.dumps(alerts, indent=2, default=str))
+        else:
+            if not alerts:
+                print("No regression alerts")
+                return
+            print("Regression Alerts")
+            print(f"{'ID':<6} {'Category':<15} {'Name':<25} {'Baseline':>10} {'Current':>10} {'Reg%':>8} {'Thresh%':>8} {'Commit':<10} {'Branch':<15} {'Ack':<4}")
+            print("-" * 120)
+            for alert in alerts:
+                acked = "Y" if alert["acknowledged"] else "N"
+                print(f"{alert['id']:<6} {alert['category']:<15} {alert['name']:<25} {alert['baseline_value']:>10.2f} {alert['current_value']:>10.2f} {alert['regression_pct']:>7.1f}% {alert['threshold_pct']:>7.1f}% {alert['commit_hash'][:8]:<10} {alert['branch']:<15} {acked:<4}")
+        return
+
+    if bc == "acknowledge":
+        alert_id = getattr(args, "alert_id", None)
+        if alert_id is None:
+            print("alert_id required")
+            raise SystemExit(1)
+        if storage.acknowledge_alert(alert_id):
+            print(f"Alert {alert_id} acknowledged")
+        else:
+            print(f"Alert {alert_id} not found")
+        return
+
+    if bc == "report":
+        alert_branch = getattr(args, "branch", None)
+        threshold = getattr(args, "threshold", 5.0)
+        output_json = getattr(args, "json", False)
+
+        detector = get_detector(storage, threshold)
+        report = detector.generate_report(branch=alert_branch or "", threshold_pct=threshold)
+
+        if output_json:
+            print(json.dumps(report, indent=2, default=str))
+        else:
+            summary = report["summary"]
+            print(f"Regression Report (threshold: {summary['threshold_pct']}%)")
+            print(f"Total: {summary['total_benchmarks']} | Regressions: {summary['regressions']} | Improvements: {summary['improvements']} | Stable: {summary['stable']}")
+            print()
+
+            if report["regressions"]:
+                print("REGRESSIONS:")
+                print(f"{'Category':<20} {'Name':<30} {'Baseline':>10} {'Current':>10} {'Reg%':>8} {'Unit':<8}")
+                print("-" * 90)
+                for r in report["regressions"]:
+                    print(f"{r['category']:<20} {r['name']:<30} {r['baseline_value']:>10.2f} {r['current_value']:>10.2f} {r['regression_pct']:>7.1f}% {r.get('unit', 'ms'):<8}")
+                print()
+
+            if report["improvements"]:
+                print("IMPROVEMENTS:")
+                print(f"{'Category':<20} {'Name':<30} {'Baseline':>10} {'Current':>10} {'Imp%':>8} {'Unit':<8}")
+                print("-" * 90)
+                for r in report["improvements"]:
+                    imp_pct = abs(r["regression_pct"])
+                    print(f"{r['category']:<20} {r['name']:<30} {r['baseline_value']:>10.2f} {r['current_value']:>10.2f} -{imp_pct:>6.1f}% {r.get('unit', 'ms'):<8}")
+        return
+
+    if bc == "trend":
+        category = getattr(args, "category", None)
+        name = getattr(args, "name", None)
+        alert_branch = getattr(args, "branch", None)
+        days = getattr(args, "days", 30)
+        output_json = getattr(args, "json", False)
+
+        if not category or not name:
+            print("category and name required")
+            raise SystemExit(1)
+
+        analysis = detector.get_trend_analysis(category, name, alert_branch or "", days)
+
+        if output_json:
+            print(json.dumps(analysis, indent=2, default=str))
+        else:
+            if analysis["status"] == "insufficient_data":
+                print(f"Insufficient data for trend analysis ({analysis['points']} points)")
+                return
+            print(f"Trend Analysis: {category}.{name}")
+            print(f"  Trend: {analysis['trend']}")
+            print(f"  Slope: {analysis['slope']:.4f}")
+            print(f"  Mean: {analysis['mean']:.2f} ms")
+            print(f"  Std Dev: {analysis['std_dev']:.2f} ms")
+            print(f"  CV: {analysis['coefficient_of_variation_pct']:.1f}%")
+            print(f"  Points: {analysis['points']} (last {days} days)")
+            print(f"  Min: {analysis['min']:.2f} ms, Max: {analysis['max']:.2f} ms")
+            print(f"  Latest: {analysis['latest']:.2f} ms")
+        return
+
+    parser.parse_args(["benchmark", "--help"])
+    return
+
+
 # ── tags subcommands ───────────────────────────────────────────────
 def _cmd_tags(args: argparse.Namespace, parser: argparse.ArgumentParser, workspace: Path, **_: Any) -> Any:
     from prismor.runtime import tags_cli
@@ -3642,6 +3875,7 @@ _COMMANDS: Dict[str, Any] = {
     "skills": _cmd_skills,
     "extensions": _cmd_extensions,
     "exec-hook": _cmd_exec_hook,
+    "benchmark": _cmd_benchmark,
 }
 
 
@@ -4152,6 +4386,55 @@ def build_parser() -> argparse.ArgumentParser:
 
     sandbox_run = sandbox_sub.add_parser("run", help="Run a command in the sandbox (what the hook rewrite calls)")
     sandbox_run.add_argument("sandbox_args", nargs=argparse.REMAINDER, help="Command after --, or on fd 3")
+
+    # ── benchmark: regression detection ─────────────────────────────────
+    benchmark_parser = subparsers.add_parser(
+        "benchmark",
+        help="Run performance benchmarks and detect regressions",
+        description="Execute Prismor performance benchmarks across categories: policy_engine, mcp_gateway, semantic_guard, secret_cloaking, sandbox, hooks, dashboard, supply_chain, audit, cli_performance. Establish baselines and detect regressions with configurable thresholds."
+    )
+    benchmark_sub = benchmark_parser.add_subparsers(dest="benchmark_command")
+    
+    bench_run = benchmark_sub.add_parser("run", help="Run benchmarks")
+    bench_run.add_argument("--category", "-c", choices=[
+        "policy_engine", "mcp_gateway", "semantic_guard", "secret_cloaking", 
+        "sandbox", "hooks", "dashboard", "supply_chain", "audit", "cli_performance"
+    ], help="Run specific category (default: all)")
+    bench_run.add_argument("--iterations", "-n", type=int, default=10, help="Iterations per benchmark")
+    bench_run.add_argument("--baseline", action="store_true", help="Establish baselines from this run")
+    bench_run.add_argument("--no-check", action="store_true", help="Skip regression check")
+    bench_run.add_argument("--threshold", "-t", type=float, default=5.0, help="Regression threshold %")
+    bench_run.add_argument("--json", action="store_true", help="Output as JSON")
+    
+    bench_baseline = benchmark_sub.add_parser("baseline", help="Manage baselines")
+    bench_baseline.add_argument("--list", "-l", action="store_true", help="List baselines")
+    bench_baseline.add_argument("--set", action="store_true", help="Set a baseline")
+    bench_baseline.add_argument("--category", "-c", help="Benchmark category")
+    bench_baseline.add_argument("--name", "-n", help="Benchmark name")
+    bench_baseline.add_argument("--value", type=float, help="Baseline value")
+    bench_baseline.add_argument("--unit", default="ms", help="Unit (default: ms)")
+    bench_baseline.add_argument("--show", action="store_true", help="Show specific baseline")
+    
+    bench_reg = benchmark_sub.add_parser("regressions", help="Show regression alerts")
+    bench_reg.add_argument("--branch", "-b", help="Filter by branch")
+    bench_reg.add_argument("--acknowledged", "-a", action="store_true", help="Show acknowledged alerts")
+    bench_reg.add_argument("--limit", "-n", type=int, default=20, help="Limit results")
+    bench_reg.add_argument("--json", action="store_true", help="Output as JSON")
+    
+    bench_ack = benchmark_sub.add_parser("acknowledge", help="Acknowledge a regression alert")
+    bench_ack.add_argument("alert_id", type=int, help="Alert ID to acknowledge")
+    
+    bench_report = benchmark_sub.add_parser("report", help="Generate regression report")
+    bench_report.add_argument("--branch", "-b", help="Filter by branch")
+    bench_report.add_argument("--threshold", "-t", type=float, default=5.0, help="Regression threshold %")
+    bench_report.add_argument("--json", action="store_true", help="Output as JSON")
+    
+    bench_trend = benchmark_sub.add_parser("trend", help="Show trend analysis")
+    bench_trend.add_argument("category", help="Benchmark category")
+    bench_trend.add_argument("name", help="Benchmark name")
+    bench_trend.add_argument("--branch", "-b", help="Filter by branch")
+    bench_trend.add_argument("--days", "-d", type=int, default=30, help="Days of history")
+    bench_trend.add_argument("--json", action="store_true", help="Output as JSON")
 
     rate_parser = subparsers.add_parser("rate", help="Inspect per-identity rolling-minute quotas")
     rate_subs = rate_parser.add_subparsers(dest="rate_command")
